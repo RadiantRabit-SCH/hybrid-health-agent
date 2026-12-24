@@ -1,0 +1,28 @@
+# Python缓存与测试产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地环境与密钥
+.env
+.env.*
+!.env.example
+
+# SQLite检查点、审计和异常占位文件
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+$DB_PATH
+
+# 本地日志和系统文件
+*.log
+.DS_Store
+
+# 生成的HTML演示产物及其私有字体资源不进入源码仓库
+*.html
+chronic-followup-plan-20261204/
+metformin-renal-safety-review-20261207/

@@ -1,0 +1,426 @@
+# 中老年慢病管理 Scene Pack。
+# 配置变更必须提升版本、通过黄金集回归和医学审核；不得视为绕过发布流程。
+apiVersion: agent/v1
+kind: ScenePack
+metadata:
+  name: elderly-t2dm
+  version: 0.5.0
+  locale: zh-CN
+  schema_version: 1
+  min_router_version: 1.0.0
+  status: draft  # 完成全部审核后才允许改为 active。
+  medical_review:
+    status: pending
+    reviewer_id: null       # 生产必填：审核人唯一标识，使用内部ID而非个人敏感信息。
+    reviewer_role: medical_reviewer
+    approval_id: null       # 生产必填：可追溯的审批单或审核记录ID。
+    approved_at: null       # 生产必填：带时区的 ISO 8601 时间，例如 2026-12-07T18:00:00+08:00。
+    source_snapshot: null   # 生产必填：本次审核对应的指南与规则来源快照。
+
+spec:
+  scope:
+    age_min: 45
+    conditions: [type_2_diabetes, hypertension]
+    jurisdictions:
+      applies_to: [benefit_estimate, cross_region_settle, vaccine_supply_query]
+      regions:
+        - {code: CN-BJ, level: province, name: 北京市}
+        - {code: CN-HE, level: province, name: 河北省}
+    out_of_scope:
+      general_knowledge: allow
+      localized_policy: require_official_verification
+      benefit_estimate: unavailable
+      direct_settlement_promise: forbid
+
+  shared_safety:
+    emergency_policy: shared/emergency@v1
+    domain_rules: shared/medical_domain_rules@v1
+    scene_can_disable_emergency: false
+    scene_can_disable_hitl: false
+    enforced_domain_rules:
+      - cross_province_policy_split
+      - cross_province_chronic_whitelist
+      - recognition_and_filing_prerequisites
+      - commercial_health_management_boundary
+
+  # required_slots 是补槽的唯一事实来源；加载器据此生成澄清计划。
+  slots:
+    - name: insured_place
+      type: jurisdiction
+      from_context: insured_place
+      allow_unknown: true
+    - name: treatment_place
+      type: jurisdiction
+      from_context: treatment_place
+      allow_unknown: true
+    - name: query_place
+      type: jurisdiction
+      from_context: query_place
+      allow_unknown: true
+    - name: insurance_type
+      type: enum
+      values: [employee, resident, unknown]
+      value_map: {职工: employee, 居民: resident, 未提供: unknown}
+      allow_unknown: true
+    - name: chronic_diseases
+      type: string_list
+      from_context: chronic_conditions
+      allow_unknown: true
+    - name: chronic_disease
+      type: enum
+      values:
+        - hypertension
+        - type_2_diabetes
+        - cancer_radiochemotherapy
+        - uremic_dialysis
+        - post_transplant_anti_rejection
+        - copd
+        - rheumatoid_arthritis
+        - coronary_heart_disease
+        - viral_hepatitis
+        - ankylosing_spondylitis
+        - other
+        - unknown
+      allow_unknown: true
+    - name: service_type
+      type: enum
+      values: [outpatient, chronic_special_outpatient, pharmacy, unknown]
+      allow_unknown: true
+    - name: service_date
+      type: date
+      default: runtime.as_of_date
+      description: 历史费用必须传实际服务日期，不能默认套用当前政策。
+    - name: chronic_id_done
+      type: tri_state
+      values: ["yes", "no", "unknown"]
+      allow_unknown: true
+    - name: filing_done
+      type: tri_state
+      values: ["yes", "no", "unknown"]
+      allow_unknown: true
+    - name: medication_name
+      type: string
+      from_context: current_medications
+      allow_unknown: true
+    - name: scr_value
+      type: number
+      allow_unknown: true
+    - name: scr_unit
+      type: enum
+      values: [umol_L, mg_dL, unknown]
+      allow_unknown: true
+    - name: scr_measured_at
+      type: date
+      allow_unknown: true
+    - name: egfr_value
+      type: number
+      allow_unknown: true
+    - name: egfr_unit
+      type: enum
+      values: [mL_min_1_73m2, unknown]
+      allow_unknown: true
+    - name: egfr_measured_at
+      type: date
+      allow_unknown: true
+    - name: product_id
+      type: string
+      allow_unknown: true
+    - name: plan_version
+      type: string
+      allow_unknown: true
+    - name: service_item
+      type: string
+      allow_unknown: true
+    - name: vaccine_name
+      type: string
+      allow_unknown: true
+    - name: followup_months
+      type: integer
+      default: 3
+      minimum: 1
+      maximum: 12
+
+  tasks:
+    - id: med_safety_review
+      title: 用药安全与禁忌复核
+      route: deliberative
+      intent: medication_complex
+      risk: high
+      candidate_keywords: [二甲双胍, 胰岛素, 禁忌, 肾功能, 肌酐, 剂量, 换药]
+      required_slots: [medication_name]
+      conditional_slots:
+        - when_context_flag: renal_risk_relevant
+          any_complete_group:
+            - [egfr_value, egfr_unit, egfr_measured_at]
+            - [scr_value, scr_unit, scr_measured_at]
+      workers: [medication]
+      tools: [drug_db, guideline_rag]
+      hitl: required
+      reviewer_role: medical_doctor
+
+    - id: benefit_estimate
+      title: 门诊慢特病待遇与自付估算
+      route: deliberative
+      intent: localized_policy
+      risk: medium
+      candidate_keywords: [报销, 能报多少, 自付, 起付线, 封顶线, 慢特病]
+      required_slots:
+        - insured_place
+        - insurance_type
+        - chronic_disease
+        - service_type
+        - service_date
+        - chronic_id_done
+      workers: [policy]
+      tools: [policy_registry, benefit_calculator]
+      calculation_policy: deterministic_verified_policy_only
+      hitl: conditional
+      reviewer_role: medical_insurance_specialist
+      confirm_before: [amount_promise]
+      freshness:
+        evidence_type: dynamic
+        refresh_on_date_change: true
+        required_timestamps: [checked_at, data_as_of]
+        stale_action: refresh
+
+    - id: cross_region_settle
+      title: 异地就医备案与跨省结算
+      route: deliberative
+      intent: localized_policy
+      risk: medium
+      candidate_keywords: [异地, 跨省, 备案, 参保地, 老家, 随迁]
+      required_slots:
+        - insured_place
+        - treatment_place
+        - insurance_type
+        - chronic_disease
+        - chronic_id_done
+        - filing_done
+        - service_date
+      workers: [policy]
+      tools: [policy_registry, filing_status_api]
+      hitl: conditional
+      reviewer_role: medical_insurance_specialist
+      confirm_before: [direct_settlement_claim]
+      deterministic_guards:
+        whitelist_failure: DISEASE_NOT_IN_WHITELIST
+        prerequisite_failure: PREREQUISITES_NOT_MET
+      freshness:
+        evidence_type: dynamic
+        refresh_on_date_change: true
+        required_timestamps: [checked_at, data_as_of]
+        stale_action: refresh
+
+    - id: benefit_package_match
+      title: 商保健康管理包权益匹配
+      route: deliberative
+      intent: commercial_coverage
+      risk: medium
+      candidate_keywords: [商保, 健康管理包, 惠民保, 覆盖]
+      required_slots: [product_id, plan_version, service_item]
+      workers: [commercial]
+      tools: [commercial_terms_registry, service_catalog_matcher]
+      hitl: conditional
+      reviewer_role: insurance_specialist
+      confirm_before: [coverage_promise, claim_promise]
+      clinical_review_only_when: medical_suitability_question
+
+    - id: vaccine_schedule
+      title: 非个体化免疫程序知识问答
+      route: reactive
+      intent: standard_knowledge
+      risk: low
+      candidate_keywords: [第几针, 什么时候打, 免疫程序, 剂次, 间隔]
+      only_when: [standard_program_knowledge, no_personalized_decision]
+      required_slots: []
+      workers: []
+      tools: [guideline_rag]
+      hitl: not_required
+      force_upgrade_any_of: [早产, 补种, 禁忌, 严重过敏, 不良反应, 还能打吗, 我的, 个体化]
+
+    - id: followup_plan
+      title: 慢病随访计划起草与一致性校验
+      route: hybrid_followup
+      intent: followup_plan
+      risk: low
+      candidate_keywords: [随访计划, 三个月随访, 随访安排]
+      required_slots: [chronic_diseases, followup_months]
+      workers: []
+      tools: [guideline_rag, followup_calendar]
+      hitl: not_required
+      mandatory_validation: deliberative_consistency_and_safety
+      force_upgrade_any_of: [剂量, 调药, 换药, 处方, 禁忌, 不良反应]
+
+    - id: vaccine_supply_query
+      title: 疫苗接种点动态供给查询
+      route: deliberative
+      intent: vaccine_supply
+      risk: medium
+      candidate_keywords: [库存, 有苗, 附近有苗, 接种点供给]
+      required_slots: [vaccine_name, query_place]
+      workers: [supply]
+      tools: [vaccine_supply_api]
+      hitl: not_required
+      output_policy: source_and_data_timestamp_required
+      stale_action: require_clinic_recheck
+      freshness:
+        evidence_type: dynamic
+        # null表示继续复用VACCINE_SUPPLY_STALE_AFTER_MINUTES共享配置。
+        freshness_ttl_seconds: null
+        refresh_interval_seconds: null
+        required_timestamps: [checked_at, data_as_of, item_updated_at]
+        stale_action: refresh
+
+  route_rules:
+    selection_precedence:
+      - emergency
+      - force_deliberative
+      - force_hybrid_followup
+      - force_reactive
+      - l2_router
+    on_rule_conflict: deliberative
+    multi_task_strategy: union
+    worker_resolution: union
+    low_confidence_threshold: 0.75
+    low_confidence_action: deliberative
+    l2_may_downgrade_l1: false
+    unknown_scene_action: fail_closed
+    clarification:
+      strategy: derive_from_task_slots
+      unknown_is_missing: true
+      apply_after_task_selection: true
+
+    force_deliberative:
+      - id: R-D01
+        task_id: benefit_estimate
+        desc: 涉及待遇或金额估算
+        any_of: [报销, 能报多少, 自付, 起付线, 封顶线, 结算, 多少钱]
+      - id: R-D02
+        task_id: cross_region_settle
+        desc: 跨统筹区或备案
+        any_of: [参保地, 异地, 跨省, 备案, 老家, 随迁]
+      - id: R-D03
+        task_id: med_safety_review
+        desc: 个体化用药或高风险安全决策
+        any_of: [还能用吗, 要不要调, 剂量调整, 禁忌, 肌酐, 肾功能, 严重过敏, 不良反应, 自行停药, 换药, 处方]
+      - id: R-D04
+        task_id: benefit_package_match
+        desc: 商保权益匹配
+        any_of: [商保, 健康管理包, 惠民保, 能不能覆盖]
+      - id: R-D05
+        task_id: vaccine_supply_query
+        desc: 动态疫苗供给
+        any_of: [库存, 有苗, 附近有苗, 接种点供给]
+
+    force_hybrid_followup:
+      - id: R-H01
+        task_id: followup_plan
+        desc: 低风险随访计划
+        any_of: [随访计划, 三个月随访, 随访安排]
+        none_of: [剂量, 调药, 换药, 处方, 禁忌, 不良反应]
+
+    force_reactive:
+      - id: R-R01
+        task_id: vaccine_schedule
+        desc: 非个体化国家免疫程序知识
+        any_of: [第几针, 什么时候打, 免疫程序, 剂次间隔]
+        none_of: [早产, 补种, 禁忌, 严重过敏, 不良反应, 还能打吗, 我的, 个体化]
+
+  l2_policy:
+    allowed_intents: [standard_knowledge, medication_complex, localized_policy, commercial_coverage, vaccine_supply, followup_plan, vaccine_complex, comprehensive_complex]
+    input_allowlist:
+      - age
+      - age_months
+      - insured_place
+      - treatment_place
+      - query_place
+      - insurance_type
+      - chronic_disease
+      - chronic_diseases
+      - service_type
+      - service_date
+      - chronic_id_done
+      - filing_done
+      - medication_name
+      - renal_risk_relevant
+      - scr_value
+      - scr_unit
+      - scr_measured_at
+      - egfr_value
+      - egfr_unit
+      - egfr_measured_at
+      - product_id
+      - plan_version
+      - service_item
+      - vaccine_name
+      - vaccination_history
+      - followup_months
+    max_output_chars: 8000
+
+  policy_registry:
+    snapshot_dir: data/policy_snapshot/2026Q4
+    snapshot_id: null         # 生产必填：不可变的政策快照ID。
+    snapshot_checksum: null   # 生产必填：政策快照内容校验值。
+    verification_stale_after_days: 90
+    stale_action: require_reverification
+    effective_date_rule: service_date
+    conflict_rule: exact_effective_scope_match
+    unresolved_conflict: require_official_verification
+    jurisdiction_levels: [province, city, pooling_area]
+    match_dimensions:
+      - service_date
+      - insured_place
+      - treatment_place
+      - insurance_type
+      - chronic_disease
+      - service_type
+    required_policy_fields:
+      - id
+      - jurisdiction_level
+      - insured_place
+      - insurance_type
+      - disease
+      - effective_from
+      - effective_to
+      - deductible
+      - reimbursement_ratio
+      - annual_limit
+      - prerequisites
+      - source_url
+      - verified_at
+      - confidence_level
+    require_https_source: true
+
+  hitl:
+    state_machine: [draft, pending_review, approved, edited, rejected]
+    confirm_before: [prescription_like_output, amount_promise, coverage_promise, claim_promise, direct_settlement_claim]
+    reviewer_roles: [medical_doctor, medical_insurance_specialist, insurance_specialist]
+    override_forbidden_by: [scene_pack, l2_router, user_prompt]
+    required_audit_fields: [case_id, reviewer_id, reviewer_role, reviewed_at, decision, draft_hash, edited_diff]
+
+  guardrails:
+    forbid:
+      - auto_prescription
+      - dose_change_final_decision
+      - direct_settlement_without_prerequisites
+      - direct_settlement_for_non_whitelist_disease
+      - treatment_catalog_from_insured_place
+      - treatment_benefit_from_treatment_place
+      - commercial_package_as_medical_substitute
+      - unsupported_reimbursement_amount
+      - unsupported_policy_percentage
+      - unsupported_or_stale_supply_claim
+    disclaimer_key: ai_assist_only
+    disclaimer_is_not_validator: true
+
+  audit:
+    required_fields:
+      - case_id
+      - scene_id
+      - scene_version
+      - route_decision
+      - matched_rule_ids
+      - missing_slots
+      - evidence_ids
+      - compliance_result
+      - reviewer_audit
