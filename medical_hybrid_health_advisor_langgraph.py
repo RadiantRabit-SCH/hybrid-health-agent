@@ -107,6 +107,7 @@ class PatientProfile(BaseModel):
     province: str
     city: str
     chronic_conditions: List[str] = Field(default_factory=list)
+    symptom_self_report: str = "未提供"
     current_medications: List[str] = Field(default_factory=list)
     allergies: List[str] = Field(default_factory=list)
     vaccination_history: List[str] = Field(default_factory=list)
@@ -1972,24 +1973,65 @@ SAMPLE_QUERIES = [
 ]
 
 
+def _prompt_profile_list(label: str) -> List[str]:
+    value = input(f"{label}（多项请用逗号分隔，未提供请直接回车）：").strip()
+    return [item.strip() for item in re.split(r"[,，、]", value) if item.strip()]
+
+
+def prompt_custom_patient_profile() -> Dict[str, Any]:
+    """通过命令行收集自定义患者画像；空白项显式记录为未提供或空列表。"""
+
+    print("\n=== 填写其他患者 Profile ===")
+    while True:
+        raw_age = input("年龄（0-120，必填）：").strip()
+        try:
+            age = int(raw_age)
+        except ValueError:
+            print("请输入整数年龄。")
+            continue
+        if 0 <= age <= 120:
+            break
+        print("年龄必须在0到120之间。")
+
+    return {
+        "patient_id": f"P-CUSTOM-{uuid.uuid4().hex[:8].upper()}",
+        "age": age,
+        "sex": input("性别（男/女/其他，未提供请直接回车）：").strip() or "未提供",
+        "province": input("参保省份（未提供请直接回车）：").strip() or "未提供",
+        "city": input("参保城市（未提供请直接回车）：").strip() or "未提供",
+        "chronic_conditions": _prompt_profile_list("既往病史/慢病诊断"),
+        "symptom_self_report": input("症状自述（未提供请直接回车）：").strip() or "未提供",
+        "current_medications": _prompt_profile_list("当前用药"),
+        "allergies": _prompt_profile_list("药物或疫苗过敏史"),
+        "vaccination_history": _prompt_profile_list("疫苗接种史"),
+        "medical_insurance_type": input("医保类型（未提供请直接回车）：").strip() or "未提供",
+        "commercial_health_package": input("商保或健康管理包（未提供请直接回车）：").strip() or "未提供",
+        "payment_preferences": _prompt_profile_list("支付或就医偏好"),
+    }
+
+
 def run_health_advisor(
     user_query: str,
     patient_id: str = "patient1",
     supplemental_info: str = "",
     review_callback: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    patient_profile: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """医生端工作台入口；复杂病例通过回调完成HITL后恢复执行。"""
 
     agent = create_health_advisor_workflow()
-    raw_profile = SAMPLE_PATIENT_PROFILES.get(patient_id, SAMPLE_PATIENT_PROFILES["patient1"])
-    patient_profile = PatientProfile(**raw_profile).model_dump()
+    raw_profile = (
+        patient_profile if patient_profile is not None
+        else SAMPLE_PATIENT_PROFILES.get(patient_id, SAMPLE_PATIENT_PROFILES["patient1"])
+    )
+    validated_profile = PatientProfile(**dict(raw_profile)).model_dump()
     case_id = f"CASE-{uuid.uuid4().hex}"
     created_at = datetime.now().astimezone().isoformat()
     initial_state = {
         "case_id": case_id,
         "created_at": created_at,
         "user_query": user_query,
-        "patient_profile": patient_profile,
+        "patient_profile": validated_profile,
         "supplemental_info": supplemental_info,
         "as_of_date": created_at[:10],
         "query_type": None,
@@ -2068,8 +2110,15 @@ def main() -> None:
             index = -1
         user_query = SAMPLE_QUERIES[index] if 0 <= index < len(SAMPLE_QUERIES) else SAMPLE_QUERIES[0]
 
-    patient_choice = input("\n选择示例患者 (1: 高血压合并糖尿病, 2: 慢阻肺合并冠心病): ").strip()
-    patient_id = "patient2" if patient_choice == "2" else "patient1"
+    patient_choice = input(
+        "\n选择患者 (1: 高血压合并糖尿病, 2: 慢阻肺合并冠心病, 3: 其他患者-手动填写Profile): "
+    ).strip()
+    custom_profile = None
+    if patient_choice == "3":
+        custom_profile = prompt_custom_patient_profile()
+        patient_id = custom_profile["patient_id"]
+    else:
+        patient_id = "patient2" if patient_choice == "2" else "patient1"
     supplemental_info = input(
         "\n如有医保政策、保单服务手册、完整用药清单或疫苗供给信息，可粘贴；没有请直接回车：\n"
     ).strip()
@@ -2081,6 +2130,7 @@ def main() -> None:
         patient_id,
         supplemental_info,
         review_callback=cli_doctor_review,
+        patient_profile=custom_profile,
     )
     elapsed = (datetime.now() - start_time).total_seconds()
 
